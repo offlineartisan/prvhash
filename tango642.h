@@ -34,6 +34,19 @@
 
 #include "prvhash_core.h"
 
+#if PRVHASH_LITTLE_ENDIAN && ( defined( __x86_64__ ) || defined( _M_X64 ))
+	#if defined( __AVX512DQ__ ) && defined( __AVX512VL__ )
+		#include <immintrin.h>
+		#define TANGO642_SIMD_AVX512 1
+	#elif defined( __AVX2__ )
+		#include <immintrin.h>
+		#define TANGO642_SIMD_AVX2 1
+	#elif defined( __SSE2__ ) || defined( _M_X64 )
+		#include <emmintrin.h>
+		#define TANGO642_SIMD_SSE2 1
+	#endif
+#endif
+
 #define TANGO642_T uint64_t // PRVHASH state variable type.
 #define TANGO642_S sizeof( TANGO642_T ) // State variable type's size.
 #define TANGO642_S_2 ( TANGO642_S * 2 )
@@ -251,6 +264,201 @@ static inline void tango642_xor( TANGO642_CTX* const ctx, void* const msg0,
 			uint8_t* const ha = (uint8_t*) ctx -> Hash;
 			size_t hp = ctx -> HashPos;
 
+#if defined( TANGO642_SIMD_AVX512 ) || defined( TANGO642_SIMD_AVX2 )
+			if( msglen >= TANGO642_S * TANGO642_PAR )
+			{
+				__m256i vSeed = _mm256_set_epi64x( (long long) SeedF4,
+					(long long) SeedF3, (long long) SeedF2,
+					(long long) SeedF1 );
+
+				__m256i vlcg = _mm256_set_epi64x( (long long) lcgF4,
+					(long long) lcgF3, (long long) lcgF2, (long long) lcgF1 );
+
+				__m256i vHash = _mm256_set_epi64x( (long long) HashF4,
+					(long long) HashF3, (long long) HashF2,
+					(long long) HashF1 );
+
+				const __m256i vOne = _mm256_set1_epi64x( 1 );
+				const __m256i vAA = _mm256_set1_epi64x(
+					(long long) 0xAAAAAAAAAAAAAAAAULL );
+
+				const __m256i v55 = _mm256_set1_epi64x(
+					(long long) 0x5555555555555555ULL );
+
+				do
+				{
+					const TANGO642_T kout = TANGO642_FN( &Seed, &lcg,
+						(TANGO642_T*) ( ha + hp ));
+
+					hp = ( hp + TANGO642_S ) & TANGO642_HASH_MASK;
+
+					vSeed = _mm256_xor_si256( vSeed,
+						_mm256_set_epi64x( (long long) kout, 0, 0, 0 ));
+
+					const __m256i vMult = _mm256_or_si256(
+						_mm256_add_epi64( vlcg, vlcg ), vOne );
+
+				#if defined( TANGO642_SIMD_AVX512 )
+					vSeed = _mm256_mullo_epi64( vSeed, vMult );
+				#else // defined( TANGO642_SIMD_AVX512 )
+					const __m256i sHi = _mm256_srli_epi64( vSeed, 32 );
+					const __m256i mHi = _mm256_srli_epi64( vMult, 32 );
+					const __m256i pLo = _mm256_mul_epu32( vSeed, vMult );
+					const __m256i pC1 = _mm256_mul_epu32( sHi, vMult );
+					const __m256i pC2 = _mm256_mul_epu32( vSeed, mHi );
+
+					vSeed = _mm256_add_epi64( pLo,
+						_mm256_slli_epi64( _mm256_add_epi64( pC1, pC2 ), 32 ));
+				#endif // defined( TANGO642_SIMD_AVX512 )
+
+					const __m256i vrs = _mm256_shuffle_epi32( vSeed, 0xB1 );
+
+					vHash = _mm256_add_epi64( vHash,
+						_mm256_add_epi64( vrs, vAA ));
+
+					vlcg = _mm256_add_epi64( vlcg,
+						_mm256_add_epi64( vSeed, v55 ));
+
+					vSeed = _mm256_xor_si256( vSeed, vHash );
+
+					const __m256i vOut = _mm256_xor_si256( vlcg, vrs );
+					const __m256i vMsg = _mm256_loadu_si256(
+						(const __m256i*) msg );
+
+					_mm256_storeu_si256( (__m256i*) msg,
+						_mm256_xor_si256( vMsg, vOut ));
+
+					msg += TANGO642_S * TANGO642_PAR;
+					msglen -= TANGO642_S * TANGO642_PAR;
+
+					const TANGO642_T h0 =
+						(TANGO642_T) _mm256_extract_epi64( vHash, 0 );
+
+					vHash = _mm256_permute4x64_epi64( vHash, 0x39 );
+					vHash = _mm256_insert_epi64( vHash,
+						(long long) HashF5, 3 );
+
+					HashF5 = h0;
+
+				} while( msglen >= TANGO642_S * TANGO642_PAR );
+
+				TANGO642_T tmp[ TANGO642_PAR ];
+				_mm256_storeu_si256( (__m256i*) tmp, vSeed );
+				SeedF1 = tmp[ 0 ]; SeedF2 = tmp[ 1 ];
+				SeedF3 = tmp[ 2 ]; SeedF4 = tmp[ 3 ];
+
+				_mm256_storeu_si256( (__m256i*) tmp, vlcg );
+				lcgF1 = tmp[ 0 ]; lcgF2 = tmp[ 1 ];
+				lcgF3 = tmp[ 2 ]; lcgF4 = tmp[ 3 ];
+
+				_mm256_storeu_si256( (__m256i*) tmp, vHash );
+				HashF1 = tmp[ 0 ]; HashF2 = tmp[ 1 ];
+				HashF3 = tmp[ 2 ]; HashF4 = tmp[ 3 ];
+			}
+#elif defined( TANGO642_SIMD_SSE2 )
+			if( msglen >= TANGO642_S * TANGO642_PAR )
+			{
+				__m128i s01 = _mm_set_epi64x( (long long) SeedF2,
+					(long long) SeedF1 );
+
+				__m128i s23 = _mm_set_epi64x( (long long) SeedF4,
+					(long long) SeedF3 );
+
+				__m128i l01 = _mm_set_epi64x( (long long) lcgF2,
+					(long long) lcgF1 );
+
+				__m128i l23 = _mm_set_epi64x( (long long) lcgF4,
+					(long long) lcgF3 );
+
+				__m128i h01 = _mm_set_epi64x( (long long) HashF2,
+					(long long) HashF1 );
+
+				__m128i h23 = _mm_set_epi64x( (long long) HashF4,
+					(long long) HashF3 );
+
+				const __m128i vOne = _mm_set1_epi64x( 1 );
+				const __m128i vAA = _mm_set1_epi64x(
+					(long long) 0xAAAAAAAAAAAAAAAAULL );
+
+				const __m128i v55 = _mm_set1_epi64x(
+					(long long) 0x5555555555555555ULL );
+
+				do
+				{
+					const TANGO642_T kout = TANGO642_FN( &Seed, &lcg,
+						(TANGO642_T*) ( ha + hp ));
+
+					hp = ( hp + TANGO642_S ) & TANGO642_HASH_MASK;
+
+					s23 = _mm_xor_si128( s23,
+						_mm_set_epi64x( (long long) kout, 0 ));
+
+					const __m128i m01 = _mm_or_si128(
+						_mm_add_epi64( l01, l01 ), vOne );
+
+					const __m128i m23 = _mm_or_si128(
+						_mm_add_epi64( l23, l23 ), vOne );
+
+					s01 = _mm_add_epi64( _mm_mul_epu32( s01, m01 ),
+						_mm_slli_epi64( _mm_add_epi64(
+						_mm_mul_epu32( _mm_srli_epi64( s01, 32 ), m01 ),
+						_mm_mul_epu32( s01, _mm_srli_epi64( m01, 32 ))), 32 ));
+
+					s23 = _mm_add_epi64( _mm_mul_epu32( s23, m23 ),
+						_mm_slli_epi64( _mm_add_epi64(
+						_mm_mul_epu32( _mm_srli_epi64( s23, 32 ), m23 ),
+						_mm_mul_epu32( s23, _mm_srli_epi64( m23, 32 ))), 32 ));
+
+					const __m128i rs01 = _mm_shuffle_epi32( s01, 0xB1 );
+					const __m128i rs23 = _mm_shuffle_epi32( s23, 0xB1 );
+
+					h01 = _mm_add_epi64( h01, _mm_add_epi64( rs01, vAA ));
+					h23 = _mm_add_epi64( h23, _mm_add_epi64( rs23, vAA ));
+					l01 = _mm_add_epi64( l01, _mm_add_epi64( s01, v55 ));
+					l23 = _mm_add_epi64( l23, _mm_add_epi64( s23, v55 ));
+					s01 = _mm_xor_si128( s01, h01 );
+					s23 = _mm_xor_si128( s23, h23 );
+
+					const __m128i o01 = _mm_xor_si128( l01, rs01 );
+					const __m128i o23 = _mm_xor_si128( l23, rs23 );
+
+					_mm_storeu_si128( (__m128i*) msg, _mm_xor_si128(
+						_mm_loadu_si128( (const __m128i*) msg ), o01 ));
+
+					_mm_storeu_si128( (__m128i*) ( msg + 16 ), _mm_xor_si128(
+						_mm_loadu_si128( (const __m128i*) ( msg + 16 )), o23 ));
+
+					msg += TANGO642_S * TANGO642_PAR;
+					msglen -= TANGO642_S * TANGO642_PAR;
+
+					const TANGO642_T h0 =
+						(TANGO642_T) _mm_cvtsi128_si64( h01 );
+
+					h01 = _mm_unpacklo_epi64( _mm_srli_si128( h01, 8 ), h23 );
+					h23 = _mm_unpacklo_epi64( _mm_srli_si128( h23, 8 ),
+						_mm_cvtsi64_si128( (long long) HashF5 ));
+
+					HashF5 = h0;
+
+				} while( msglen >= TANGO642_S * TANGO642_PAR );
+
+				TANGO642_T tmp[ TANGO642_PAR ];
+				_mm_storeu_si128( (__m128i*) tmp, s01 );
+				_mm_storeu_si128( (__m128i*) ( tmp + 2 ), s23 );
+				SeedF1 = tmp[ 0 ]; SeedF2 = tmp[ 1 ];
+				SeedF3 = tmp[ 2 ]; SeedF4 = tmp[ 3 ];
+
+				_mm_storeu_si128( (__m128i*) tmp, l01 );
+				_mm_storeu_si128( (__m128i*) ( tmp + 2 ), l23 );
+				lcgF1 = tmp[ 0 ]; lcgF2 = tmp[ 1 ];
+				lcgF3 = tmp[ 2 ]; lcgF4 = tmp[ 3 ];
+
+				_mm_storeu_si128( (__m128i*) tmp, h01 );
+				_mm_storeu_si128( (__m128i*) ( tmp + 2 ), h23 );
+				HashF1 = tmp[ 0 ]; HashF2 = tmp[ 1 ];
+				HashF3 = tmp[ 2 ]; HashF4 = tmp[ 3 ];
+			}
+#else
 			while( msglen >= TANGO642_S * TANGO642_PAR )
 			{
 				SeedF4 ^= TANGO642_FN( &Seed, &lcg, (TANGO642_T*) ( ha + hp ));
@@ -284,6 +492,7 @@ static inline void tango642_xor( TANGO642_CTX* const ctx, void* const msg0,
 
 				msglen -= TANGO642_S * TANGO642_PAR;
 			}
+#endif
 
 			SeedF4 ^= TANGO642_FN( &Seed, &lcg, (TANGO642_T*) ( ha + hp ));
 			hp = ( hp + TANGO642_S ) & TANGO642_HASH_MASK;
